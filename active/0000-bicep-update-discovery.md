@@ -10,7 +10,7 @@ Bicep Issue Number(s): "[#8324](https://github.com/Azure/bicep/issues/8324)"
 
 ## Summary
 
-Add two Bicep CLI operations. One reports newer versions of a project's dependencies, as a human-readable table or versioned JSON. The other moves one named dependency to an exact version everywhere the project references it. Bicep owns reading source and configuration, following local references, looking up versions, and editing files. What to call these operations, and whether they belong under a new command group, is an [open question](#command-shape-and-naming-open) for the Bicep Community Call.
+Add two operations under the `bicep dependency` CLI command group. `outdated` reports newer versions of a project's dependencies, as a human-readable table or versioned JSON. `update` moves one named dependency to an exact version everywhere the project references it. Bicep owns reading source and configuration, following local references, looking up versions, and editing files.
 
 Dependabot uses these operations to support Bicep through separate ecosystems, one per kind of dependency. The initial implementation covers two:
 
@@ -70,23 +70,19 @@ Dependabot configuration has no ecosystem-specific options. With one Bicep ecosy
 
 ### Client side changes
 
-#### Command shape and naming (open)
+#### Command group
 
-The two operations need names, and the design review didn't settle them. Bicep isn't a package manager, and a top-level `bicep update` could easily be read as updating the Bicep CLI itself, the way [`az bicep upgrade`](https://learn.microsoft.com/en-us/cli/azure/bicep#az-bicep-upgrade) does. We'll take these options to the Bicep Community Call:
+The operations are `bicep dependency outdated` and `bicep dependency update`, following the singular-noun command group convention proposed in [#33](https://github.com/Azure/bicep-reps/pull/33). The group names what the operations act on, not how many dependencies they process, consistent with [`helm dependency`](https://helm.sh/docs/helm/helm_dependency/) and [`dotnet package`](https://learn.microsoft.com/en-us/dotnet/core/tools/dotnet-package-list).
 
-**Option A: a command group.** Both operations live under a dependency- or artifact-oriented group, such as `bicep dependencies outdated` and `bicep dependencies update`. This follows [`helm dependency list|update`](https://helm.sh/docs/helm/helm_dependency/) and [`dotnet package list|add`](https://learn.microsoft.com/en-us/dotnet/core/tools/dotnet-package-list). It reads unambiguously and leaves room for related operations later. The group's name is itself a question: "artifacts" matches the ecosystem but doesn't describe the CLI pin, "packages" suggests a package manager, and "dependencies" is long.
+One group covers the different dependency kinds; there are no kind-specific subgroups. Discovery reports every supported kind unless restricted with `--kind artifacts` or `--kind cli`. Updates identify the kind from the target: an artifact reference for modules and extensions, or `bicep@<version>` for the CLI pin. Resource API versions remain [deferred](#resource-api-versions-deferred); adding them later would require a new kind and a defined update target syntax, not another command group.
 
-**Option B: top-level commands.** `bicep outdated` and `bicep update`, following [`npm outdated`](https://docs.npmjs.com/cli/v11/commands/npm-outdated/), [`npm update`](https://docs.npmjs.com/cli/v11/commands/npm-update/), and [`cargo update`](https://doc.rust-lang.org/cargo/commands/cargo-update.html). They're short and familiar to anyone who uses those tools, at the cost of the ambiguity above.
-
-The verbs are open too. `outdated` and `update` are familiar package-management terms, but that doesn't make them the clearest terms for the Bicep CLI; for example, `list` might read better under a group.
-
-The rest of this REP writes the discovery and update operations as `bicep outdated` and `bicep update` for readability only; every command line below is illustrative. Under any naming, their arguments, output, and JSON contract are the same.
+The name covers both artifacts and the CLI pin without suggesting that Bicep is a package manager. It also avoids the ambiguity of a top-level update command, which could be read as upgrading the running CLI itself, as [`az bicep upgrade`](https://learn.microsoft.com/en-us/cli/azure/bicep#az-bicep-upgrade) does.
 
 #### Discovery operation
 
 ```text
-bicep outdated <file> [--kind artifacts|cli] [--exclude <glob>]... [--config <path>] [--output-format human|json]
-bicep outdated --pattern <glob> [--kind ...] [--exclude <glob>]... [--config <path>] [--output-format human|json]
+bicep dependency outdated <file> [--kind artifacts|cli] [--exclude <glob>]... [--config <path>] [--output-format human|json]
+bicep dependency outdated --pattern <glob> [--kind ...] [--exclude <glob>]... [--config <path>] [--output-format human|json]
 ```
 
 The input is one or more entrypoints, following the `--pattern` convention of `build`, `lint`, `format`, and `restore`. `--kind` restricts the report to one kind; without it, every supported kind is reported. Automation should always pass `--kind`. `--exclude` (repeatable) names files that are read to follow the graph but never reported or edited, which is how Dependabot's `exclude-paths` reaches Bicep. `--config` behaves as in [REP 0029](https://github.com/Azure/bicep-reps/blob/main/active/0029-cli-config-option.md). The command makes no changes.
@@ -94,7 +90,7 @@ The input is one or more entrypoints, following the `--pattern` convention of `b
 Human output groups occurrences by kind and shows only those with a newer version:
 
 ```text
-$ bicep outdated infra/main.bicep
+$ bicep dependency outdated infra/main.bicep
 Artifacts
   Source                  Dependency                                                   Current        Latest
   shared/storage.bicep:1  br/public:avm/res/storage/storage-account                    0.6.0          0.33.1
@@ -105,7 +101,7 @@ Bicep CLI
   build/bicepconfig.json  bicep                                                        0.50.0         0.51.0
 ```
 
-**Dependency** is written the way it's written in source; add `:` or `@` and a version to pass it to `bicep update`. **Latest** is the newest stable version at the dependency's [source](#version-sources); when the current version is itself a prerelease, prereleases are considered too, so a preview extension can move to a newer preview or to a stable release. The table states what's available; it doesn't recommend updating. When nothing is newer, the command prints `No newer versions found.` rather than an empty table.
+**Dependency** is written the way it's written in source; add `:` or `@` and a version to pass it to `bicep dependency update`. **Latest** is the newest stable version at the dependency's [source](#version-sources); when the current version is itself a prerelease, prereleases are considered too, so a preview extension can move to a newer preview or to a stable release. The table states what's available; it doesn't recommend updating. When nothing is newer, the command prints `No newer versions found.` rather than an empty table.
 
 This shape follows [`npm outdated`](https://docs.npmjs.com/cli/v11/commands/npm-outdated/) and [`dotnet package list --outdated`](https://learn.microsoft.com/en-us/dotnet/core/tools/dotnet-package-list), which also offers a versioned JSON format for tools. npm's extra "Wanted" column is the newest version within the range in `package.json`; Bicep artifacts are exact pins, so there's no equivalent.
 
@@ -193,16 +189,16 @@ Artifact tags and dates in these examples are real, though the module's `version
 #### Update operation
 
 ```text
-bicep update <file> <dependency> [--from <version>] [--exclude <glob>]... [--config <path>] [--output-format human|json]
-bicep update --pattern <glob> <dependency> [--from <version>] [--exclude <glob>]... [--config <path>] [--output-format human|json]
+bicep dependency update <file> <dependency> [--from <version>] [--exclude <glob>]... [--config <path>] [--output-format human|json]
+bicep dependency update --pattern <glob> <dependency> [--from <version>] [--exclude <glob>]... [--config <path>] [--output-format human|json]
 ```
 
 `<dependency>` names a dependency and its target version in Bicep's own syntax:
 
 ```sh
-bicep update infra/main.bicep 'br/public:avm/res/storage/storage-account:0.8.0'
-bicep update infra/main.bicep 'br:mcr.microsoft.com/bicep/extensions/microsoftgraph/v1.0:1.0.0' --from 0.1.8-preview
-bicep update infra/main.bicep 'bicep@0.51.0'
+bicep dependency update infra/main.bicep 'br/public:avm/res/storage/storage-account:0.8.0'
+bicep dependency update infra/main.bicep 'br:mcr.microsoft.com/bicep/extensions/microsoftgraph/v1.0:1.0.0' --from 0.1.8-preview
+bicep dependency update infra/main.bicep 'bicep@0.51.0'
 ```
 
 Artifacts use the `:tag` form of an artifact reference, and the CLI uses the reserved name `bicep`. That name can't be confused with an artifact, which always has a scheme or alias prefix.
@@ -222,7 +218,7 @@ If any check fails, it exits nonzero and changes nothing; otherwise all edits ar
 
 #### Following the source and configuration graph
 
-`bicep outdated main.bicep` follows the local references it reaches, including local targets selected through aliases or redirects. For each reached file, Bicep resolves its own effective configuration, including an `extends` chain that can leave the entrypoint's directory. Bicep also tracks which file declares each setting, which is how `update` knows to edit a base configuration rather than add an override to the leaf.
+`bicep dependency outdated main.bicep` follows the local references it reaches, including local targets selected through aliases or redirects. For each reached file, Bicep resolves its own effective configuration, including an `extends` chain that can leave the entrypoint's directory. Bicep also tracks which file declares each setting, which is how `update` knows to edit a base configuration rather than add an override to the leaf.
 
 Traversal covers local source and configuration only, not the contents of published artifacts. A reference to a file outside the repository can work locally, but a hosted Dependabot job can't read it; the job must report that it couldn't analyze the graph rather than return a partial inventory.
 
@@ -245,7 +241,7 @@ Dependabot's [`cooldown`](https://docs.github.com/en/code-security/reference/sup
 
 The updater always starts with the latest Bicep CLI from the CDN, then switches to the project's pinned version when there is one. This happens in the updater's file parser step, described under [Dependabot integration](#dependabot-integration):
 
-1. Run the latest CLI's `bicep outdated --kind <kind> --output-format json` on the entrypoints. Its `bicep` block reports the effective [`bicep.version`](https://github.com/Azure/bicep-reps/blob/main/active/0000-bicep-version-pinning.md) constraint across every reached file, whether the running CLI satisfies it, and the newest CDN release that does. Resolving the pin reads configuration only, and `outdated` reports an unsatisfied pin in this block rather than failing on it, so the latest CLI can always get this far.
+1. Run the latest CLI's `bicep dependency outdated --kind <kind> --output-format json` on the entrypoints. Its `bicep` block reports the effective [`bicep.version`](https://github.com/Azure/bicep-reps/blob/main/active/0000-bicep-version-pinning.md) constraint across every reached file, whether the running CLI satisfies it, and the newest CDN release that does. Resolving the pin reads configuration only, and `outdated` reports an unsatisfied pin in this block rather than failing on it, so the latest CLI can always get this far.
 2. If the running CLI satisfies the constraint, or there's no constraint, use its results.
 3. Otherwise, if the pinned release has these operations, download `downloadUrl` and rerun with that version. The download logic is the same as `BicepInstaller`'s, and the `outdated` output is how the CLI shares it with an updater that isn't written in .NET.
 4. If the pinned release is too old to have these operations, see [pins older than these operations](#pins-older-than-these-operations-open).
@@ -288,9 +284,9 @@ updates:
 A single `bicep` updater image handles every Bicep `package-ecosystem` value and routes them internally, sharing the CLI bootstrap, process runner, and JSON adapter. Following [Dependabot's new ecosystem guide](https://github.com/dependabot/dependabot-core/blob/main/NEW_ECOSYSTEMS.md):
 
 - **File fetcher** clones the repository, as several existing ecosystems do, so Bicep can follow references and `extends` chains without the updater parsing them first. The entrypoints are the `.bicep` and `.bicepparam` files directly in `directory`; `directories` adds more. They select where analysis starts, not the edge of the graph.
-- **File parser** downloads the latest CLI from the CDN and runs the [bootstrap](#bicep-cli-bootstrap): `bicep outdated --kind <kind>` with `--exclude` for each `exclude-paths` entry, then a rerun with the pinned CLI if the `bicep` block calls for one. It records which CLI produced the final results and maps each dependency to a Dependabot dependency with one requirement per occurrence, carrying `publishedAt` into Dependabot's release metadata. `bicep-cli` jobs skip the switch and always use the latest CLI.
+- **File parser** downloads the latest CLI from the CDN and runs the [bootstrap](#bicep-cli-bootstrap): `bicep dependency outdated --kind <kind>` with `--exclude` for each `exclude-paths` entry, then a rerun with the pinned CLI if the `bicep` block calls for one. It records which CLI produced the final results and maps each dependency to a Dependabot dependency with one requirement per occurrence, carrying `publishedAt` into Dependabot's release metadata. `bicep-cli` jobs skip the switch and always use the latest CLI.
 - **Update checker** selects a target version from `versions`, as below.
-- **File updater** runs `bicep update` with the same CLI the parser settled on, passing the canonical `name`, the target, `--from`, and the same exclusions, and returns the changed files.
+- **File updater** runs `bicep dependency update` with the same CLI the parser settled on, passing the canonical `name`, the target, `--from`, and the same exclusions, and returns the changed files.
 
 | Ecosystem | Version selection |
 | --- | --- |
@@ -336,11 +332,11 @@ With the `dependabot.yml` above:
 
 1. The `bicep-artifacts` job starts with the latest CLI, finds the `0.50.0` pin through the root configuration's `extends`, downloads `0.50.0`, and reruns `outdated` with it. If the pin were older than the first release with these operations, this step would follow whichever [old-pin behavior](#pins-older-than-these-operations-open) is confirmed.
 2. `outdated` follows `infra/main.bicep` to `shared/storage.bicep`, outside `/infra`, and reports every newer tag through `0.33.1`, each with its publication date.
-3. Dependabot selects `0.33.1` and runs `bicep update infra/main.bicep 'br:mcr.microsoft.com/bicep/avm/res/storage/storage-account:0.33.1' --from 0.6.0`. Only the tag in `shared/storage.bicep` changes, and it keeps its `br/public:` spelling.
+3. Dependabot selects `0.33.1` and runs `bicep dependency update infra/main.bicep 'br:mcr.microsoft.com/bicep/avm/res/storage/storage-account:0.33.1' --from 0.6.0`. Only the tag in `shared/storage.bicep` changes, and it keeps its `br/public:` spelling.
 4. The `bicep-cli` job proposes `bicep@0.51.0`, editing `build/bicepconfig.json`, where the pin is declared.
 5. The resource API version is untouched; resource updates aren't part of this proposal.
 
-Without Dependabot, a person can run `bicep outdated infra/main.bicep` to see the same table and `bicep update` to apply a version they choose.
+Without Dependabot, a person can run `bicep dependency outdated infra/main.bicep` to see the same table and `bicep dependency update` to apply a version they choose.
 
 ## Tradeoffs
 
@@ -368,7 +364,7 @@ Without Dependabot, a person can run `bicep outdated infra/main.bicep` to see th
 
 ## Rollout plan
 
-1. Settle the command shape and names after the Bicep Community Call.
+1. Coordinate the `dependency` command group with the CLI naming convention proposed in [#33](https://github.com/Azure/bicep-reps/pull/33).
 2. Extract the linters' version lookup and comparison into shared code without changing linter results. This preserves the existing handling of every ARM API version suffix, so a future resource design can build on it; no resource support ships in this rollout.
 3. Implement the operations for artifacts and CLI pins, marked experimental in CLI help until the JSON schema stabilizes. Test unsupported references, lookup errors, inherited pins and extension declarations, release dates, and stale `--from` values.
 4. Add the `bicep` updater image to dependabot-core with the `bicep-artifacts` and `bicep-cli` ecosystems, run against a prerelease Bicep build. Open the matching smoke test pull request, including cooldown cases for both ecosystems, and validate end to end against public AVM consumers, such as [Azure/alz-bicep-accelerator](https://github.com/Azure/alz-bicep-accelerator) and [Azure-Samples/azure-search-openai-demo](https://github.com/Azure-Samples/azure-search-openai-demo), then against a private registry before claiming support.
@@ -381,7 +377,6 @@ No ARM feature flag or deployment API change is needed. Discovery doesn't deploy
 
 To resolve through this REP before merging:
 
-- **Command shape and naming**: A command group (Option A) or top-level commands (Option B), and whether `outdated` and `update` are the right verbs. Pending feedback from the Bicep Community Call; see [command shape and naming](#command-shape-and-naming-open).
 - **Old pins**: Confirm that Dependabot falls back to the latest CLI with a warning, as the design review leaned, rather than failing; see [pins older than these operations](#pins-older-than-these-operations-open).
 - **Reachable files**: Confirm with Dependabot maintainers that updates to reachable files outside `directory` are acceptable for hosted jobs.
 
@@ -398,4 +393,4 @@ To resolve through implementation before stabilization:
 - Automatic compilation, deployment validation, or merging.
 - Bicep automatically switching to a pinned version for all commands.
 
-_Drafted by Copilot with GPT-6 Sol and Claude Opus 5.5._
+_Drafted by Copilot with GPT-6 Sol, Claude Opus 5.5, and GPT-6.1 Sol._
