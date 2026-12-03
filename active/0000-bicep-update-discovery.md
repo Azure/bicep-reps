@@ -81,11 +81,15 @@ The name covers both artifacts and the CLI pin without suggesting that Bicep is 
 #### Discovery operation
 
 ```text
-bicep dependency outdated <file> [--kind artifacts|cli] [--exclude <glob>]... [--config <path>] [--output-format human|json]
-bicep dependency outdated --pattern <glob> [--kind ...] [--exclude <glob>]... [--config <path>] [--output-format human|json]
+bicep dependency outdated <file> [--kind artifacts|cli] [--exclude <glob>]... [--config <path>] [--format human|json]
+bicep dependency outdated --pattern <glob> [--pattern <glob>]... [--kind artifacts|cli] [--exclude <glob>]... [--config <path>] [--format human|json]
 ```
 
-The input is one or more entrypoints, following the `--pattern` convention of `build`, `lint`, `format`, and `restore`. `--kind` restricts the report to one kind; without it, every supported kind is reported. Automation should always pass `--kind`. `--exclude` (repeatable) names files that are read to follow the graph but never reported or edited, which is how Dependabot's `exclude-paths` reaches Bicep. `--config` behaves as in [REP 0029](https://github.com/Azure/bicep-reps/blob/main/active/0029-cli-config-option.md). The command makes no changes.
+The input is either one explicit file or a union of glob matches, following the `--pattern` convention of `build`, `lint`, `format`, and `restore`. These new operations allow `--pattern` to repeat; this is a requirement for their implementation, not a claim that existing commands support repetition. Patterns are relative to the current directory and can name different directories. Bicep deduplicates matched entrypoints before following the graph. The file and pattern forms are mutually exclusive, and an empty union is an input error.
+
+For example, `bicep dependency outdated --pattern 'infra/*.bicep' --pattern 'infra/*.bicepparam' --pattern 'apps/*.bicep'` analyzes both file types and multiple directories in one invocation, without relying on brace expansion.
+
+`--kind` restricts the report to one kind; without it, every supported kind is reported. Automation should always pass `--kind`. `--exclude` (repeatable) names files that are read to follow the graph but never reported or edited, which is how Dependabot's `exclude-paths` reaches Bicep. Exclusion globs match normalized, current-directory-relative paths with `/` separators, the same paths used in JSON; local callers can use `../` to exclude reached files outside that directory. Hosted jobs still reject references outside the repository. `--config` behaves as in [REP 0029](https://github.com/Azure/bicep-reps/blob/main/active/0029-cli-config-option.md). `--format` defaults to `human`, and the command makes no changes.
 
 Human output groups occurrences by kind and shows only those with a newer version:
 
@@ -98,22 +102,23 @@ Artifacts
 
 Bicep CLI
   Source                  Dependency                                                   Current        Latest
-  build/bicepconfig.json  bicep                                                        0.50.0         0.51.0
+  build/bicepconfig.json:1  bicep                                                      0.50.0         0.51.0
 ```
 
-**Dependency** is written the way it's written in source; add `:` or `@` and a version to pass it to `bicep dependency update`. **Latest** is the newest stable version at the dependency's [source](#version-sources); when the current version is itself a prerelease, prereleases are considered too, so a preview extension can move to a newer preview or to a stable release. The table states what's available; it doesn't recommend updating. When nothing is newer, the command prints `No newer versions found.` rather than an empty table.
+**Dependency** is written the way it's written in source; add `:` or `@` and a version to pass it to `bicep dependency update`. **Latest** is the newest stable version at the dependency's [source](#version-sources); when the current version is itself a prerelease, prereleases are considered too, so a preview extension can move to a newer preview or to a stable release. This prerelease filter is a policy of the human table, applied after strict SemVer parsing and precedence comparison; it is not inherited from the module linter. The table states what's available; it doesn't recommend updating. When nothing is newer, the command prints `No newer versions found.` rather than an empty table.
 
 This shape follows [`npm outdated`](https://docs.npmjs.com/cli/v11/commands/npm-outdated/) and [`dotnet package list --outdated`](https://learn.microsoft.com/en-us/dotnet/core/tools/dotnet-package-list), which also offers a versioned JSON format for tools. npm's extra "Wanted" column is the newest version within the range in `package.json`; Bicep artifacts are exact pins, so there's no equivalent.
 
-With `--output-format json`, the command writes an inventory to stdout. Dependencies are grouped by canonical identity, with every occurrence and every known version, so a caller can apply its own policy:
+With `--format json`, the command writes an inventory to stdout. Dependencies are grouped by canonical identity, with every occurrence and every comparable version, including prereleases regardless of the current version, so a caller can apply its own policy:
 
 ```json
 {
   "schemaVersion": 1,
   "bicep": {
     "running": "0.51.0",
-    "constraint": "0.50.0",
-    "declaredIn": ["build/bicepconfig.json"],
+    "constraints": [
+      { "constraint": "0.50.0", "declaredIn": ["build/bicepconfig.json"] }
+    ],
     "satisfied": false,
     "resolved": "0.50.0",
     "downloadUrl": "https://downloads.bicep.azure.com/v0.50.0/bicep-linux-x64"
@@ -149,7 +154,7 @@ With `--output-format json`, the command writes an inventory to stdout. Dependen
       ],
       "occurrences": [
         {
-          "location": { "file": "bicepconfig.json", "line": 3, "column": 25 },
+          "location": { "file": "bicepconfig.json", "line": 3, "column": 37 },
           "reference": "br:mcr.microsoft.com/bicep/extensions/microsoftgraph/v1.0:0.1.8-preview",
           "version": "0.1.8-preview",
           "status": "checked"
@@ -177,23 +182,48 @@ With `--output-format json`, the command writes an inventory to stdout. Dependen
 }
 ```
 
-- `bicep` describes the running CLI and the effective `bicep.version` constraint across all reached files, used by the [bootstrap](#bicep-cli-bootstrap) below. `downloadUrl` is for the running platform, so the caller doesn't need to know the CDN's layout.
+- `bicep` describes the running CLI and the effective `bicep.version` constraints across all reached files, used by the [bootstrap](#bicep-cli-bootstrap) below. `running` is a version string; `constraints` is an array grouping each distinct constraint string with the paths that declare it, deduplicating inherited declarations. It remains present even with `--kind artifacts`. `satisfied` is a boolean or `null` when unknown; `resolved` and `downloadUrl` are strings or `null`. All five fields are always present.
 - `name` is the canonical identity: for artifacts, the fully qualified reference with aliases resolved through each occurrence's own effective configuration. It's the form automation should pass to `update`. `type` distinguishes modules from extensions.
-- `versions` lists every version known at the source, with `publishedAt` where the source provides it, which Dependabot needs for [cooldowns](#release-dates-for-cooldowns). Dependabot uses this list to apply its own filters, as it does with other registries.
-- Paths are relative to the current directory, and positions are 1-based. An occurrence declared in configuration, such as a CLI pin or an extension, is in the file that declares it, which can differ for each source file.
-- An occurrence that can't be checked has `status: "unsupported"` with a `reason` (for example, `"non-comparable-tag"` or `"template-spec"`) instead of disappearing. A lookup failure has `status: "error"` and a matching `errors` entry with a location, a stable `code` such as `"registry-auth-failed"`, and a message; it makes the exit code nonzero. An empty `dependencies` array is a success.
-- Diagnostics go to stderr. Neither stream contains credentials.
+- `versions` lists every comparable version known at the source, with `publishedAt` where the source provides it, which Dependabot needs for [cooldowns](#release-dates-for-cooldowns). Dependabot applies its own prerelease and other filters to this list, independently of the human table.
+- Paths are relative to the current directory, and positions are 1-based. An occurrence's position identifies the opening quote of the reference or version string. An occurrence declared in configuration, such as a CLI pin or an extension, is in the file that declares it, which can differ for each source file.
+- `errors` is always an array. Each error has a stable `code` and a human-readable `message`; `location` identifies a source or configuration file when available, with 1-based `line` and `column` when known. Callers use codes, not message text, for decisions.
+
+The pin-resolution fields have these meanings:
+
+| Pin state | `constraints` | `satisfied` | `resolved` / `downloadUrl` | `errors` / exit code |
+| --- | --- | --- | --- | --- |
+| No effective pin | `[]` | `true` | Both `null`; no handoff needed | `[]` / 0 |
+| At least one release satisfies all constraints | Declared constraints and files | Whether `running` satisfies all constraints | Newest matching CDN version and its URL for the running platform | `[]` / 0, even when `satisfied` is `false` |
+| Reached pins conflict | Declared constraints and files | `false` | Both `null` | `bicep-version-conflict` / 1 |
+| Constraints are compatible but no published release matches | Declared constraints and files | Whether `running` satisfies all constraints | Both `null` | `bicep-version-not-found` / 1 |
+| Configuration or release lookup prevents resolution | Constraints discovered before failure | `null` (unknown) | Both `null` | `config-read-failed`, `bicep-version-invalid`, or `cli-release-lookup-failed`, as appropriate / 1 |
+
+The success rows assume no unrelated discovery errors. A conflict is an error for this invocation, including with `--kind cli`, not merely a request to switch compilers. `satisfied: false` with a non-null `resolved` and no errors is the successful bootstrap handoff shown above. A combined invocation requests one common compiler; unrelated entrypoints can require different compilers without either project being invalid. Their combined constraints may conflict or may overlap only where no release exists. The adapter handles both cases by splitting the invocation as described below, not by accepting the failed inventory.
+
+Occurrences are retained even when they cannot supply candidates:
+
+| `status` | Additional fields | Meaning |
+| --- | --- | --- |
+| `checked` | None | Lookup succeeded, including when no newer version exists. |
+| `unsupported` | `reason`, such as `non-comparable-tag`, `template-spec`, `digest-reference`, `version-range`, or `reference-kind-not-supported` | Reference cannot be edited by this preview; not an error by itself. |
+| `error` | None | Analysis or lookup failed; a matching entry in `errors` identifies the occurrence and the failure, such as `registry-auth-failed`. |
+
+An unsupported or failed occurrence keeps its original `reference`, `version` when present, and location. Use the canonical `name` when resolvable, otherwise the original versionless dependency reference; `versions` is empty if no versions could be obtained. Callers must inspect occurrence status before selecting an update.
+
+A CLI range occurrence has `kind: "cli"` on its dependency, `status: "unsupported"`, `reason: "version-range"`, and `reference` containing the original range text; `version` is omitted because there is no exact installed version to update. The range still participates in `bicep.constraints` and bootstrap resolution. Dependabot reports it but does not propose an edit.
+
+For a recognized invocation requesting JSON, stdout contains exactly one inventory object, including on analysis, input-validation, or lookup failure. Exit code 0 means no errors, including an empty `dependencies` array or unsupported occurrences; exit code 1 means `errors` is nonempty. An early input failure uses `dependencies: []` and the unknown-resolution pin state above, with an `invalid-input` error. A failed inventory may be partial; Dependabot must not propose updates from it. Human-readable diagnostics also go to stderr, never stdout. Command-line syntax errors that prevent invocation and abrupt process failures need not produce JSON; callers must handle nonzero exits with absent or invalid JSON. Neither stream contains credentials.
 
 Artifact tags and dates in these examples are real, though the module's `versions` list is abbreviated. Bicep CLI versions are hypothetical future releases that include these operations. The JSON is a versioned CLI contract with its own `schemaVersion`, not an export of compiler objects. Bicep commits to keeping a schema version stable once it ships outside experimental, and adds new kinds or fields under the same version only when older callers can ignore them. The `bicep` block is part of every schema version, because a newer CLI uses it to hand off to an older one.
 
 #### Update operation
 
 ```text
-bicep dependency update <file> <dependency> [--from <version>] [--exclude <glob>]... [--config <path>] [--output-format human|json]
-bicep dependency update --pattern <glob> <dependency> [--from <version>] [--exclude <glob>]... [--config <path>] [--output-format human|json]
+bicep dependency update <file> <dependency> [--from <version>] [--exclude <glob>]... [--config <path>] [--format human|json]
+bicep dependency update --pattern <glob> [--pattern <glob>]... <dependency> [--from <version>] [--exclude <glob>]... [--config <path>] [--format human|json]
 ```
 
-`<dependency>` names a dependency and its target version in Bicep's own syntax:
+The file and repeatable-pattern forms select entrypoints exactly as for `outdated`; `--format` defaults to `human`. `<dependency>` names a dependency and its target version in Bicep's own syntax:
 
 ```sh
 bicep dependency update infra/main.bicep 'br/public:avm/res/storage/storage-account:0.8.0'
@@ -203,7 +233,15 @@ bicep dependency update infra/main.bicep 'bicep@0.51.0'
 
 Artifacts use the `:tag` form of an artifact reference, and the CLI uses the reserved name `bicep`. That name can't be confused with an artifact, which always has a scheme or alias prefix.
 
-`update` changes every non-excluded occurrence reachable from the entrypoints whose identity matches and whose current version is older than the target. That includes artifacts declared in configuration, so updating an extension edits both `extension` declarations in source and `extensions` entries in `bicepconfig.json`. Occurrences already at or past the target are left alone, so with `0.6.0` and `0.8.0` occurrences, updating to `0.8.0` moves only the first. An artifact given as an alias is resolved through the entrypoint's effective configuration, and each occurrence is compared through its own, so `br/public:...` and the equivalent `br:mcr.microsoft.com/...` both match and each keeps its own spelling. If an alias resolves to different registries in different parts of the graph, `update` rejects it as ambiguous and the caller passes the canonical `name` from `outdated` instead. `--from` narrows the change to occurrences currently at that version; Dependabot always passes it, so a pull request changes exactly the requirements it describes. For a CLI pin, the edit goes to the configuration file that declares `bicep.version`, which may be a base configuration reached through `extends`.
+`update` applies these rules:
+
+- Change every non-excluded, reachable occurrence whose identity matches and whose version is older than the target, including artifacts declared in configuration.
+- Updating an extension edits matching `extension` declarations and `extensions` entries in `bicepconfig.json`.
+- Leave occurrences already at or past the target alone: updating `0.6.0` and `0.8.0` occurrences to `0.8.0` moves only the first.
+- Resolve an input alias through each entrypoint's effective configuration, and compare each occurrence through its own. Equivalent alias and canonical references match, and each keeps its own spelling.
+- Reject an alias that resolves to different registries across the graph as ambiguous; the caller must pass the canonical `name` from `outdated`.
+- With `--from`, change only occurrences currently at that version. Dependabot always passes it so the pull request changes exactly the requirements it describes.
+- For a CLI pin, edit the configuration file that declares `bicep.version`, including a base configuration reached through `extends`.
 
 Only the version text changes; aliases, formatting, comments, and other references are preserved. Before writing anything, `update` checks that:
 
@@ -212,7 +250,21 @@ Only the version text changes; aliases, formatting, comments, and other referenc
 - the target compares with the current versions as SemVer, so a non-comparable tag is never "upgraded"; and
 - a CLI pin is an exact version, not a range.
 
-If any check fails, it exits nonzero and changes nothing; otherwise all edits are written together. It prints `Updated br/public:avm/res/storage/storage-account 0.6.0 -> 0.8.0 in shared/storage.bicep`, or with `--output-format json`, `{"schemaVersion":1,"changedFiles":["shared/storage.bicep"]}`.
+If any check fails, it exits with code 1 and changes nothing; otherwise all edits are written together and it exits with code 0. Human output is `Updated br/public:avm/res/storage/storage-account 0.6.0 -> 0.8.0 in shared/storage.bicep`.
+
+With `--format json`, stdout contains exactly one object with `schemaVersion`, `changedFiles`, and `errors`. Success is `{"schemaVersion":1,"changedFiles":["shared/storage.bicep"],"errors":[]}`. A pre-write failure returns an empty `changedFiles` array and errors using the discovery error shape, with human-readable diagnostics also on stderr:
+
+```json
+{
+  "schemaVersion": 1,
+  "changedFiles": [],
+  "errors": [
+    { "code": "no-matching-occurrences", "message": "No occurrences match the dependency and --from version." }
+  ]
+}
+```
+
+Other stable pre-write error codes are `invalid-input`, `ambiguous-dependency`, `target-version-not-found`, `non-comparable-tag`, and `non-exact-cli-pin`, plus the applicable configuration and lookup codes from discovery. The same exception for command-line syntax errors and abrupt process failures applies. Dependabot requires both exit code 0 and an empty `errors` array before accepting changed files.
 
 `update` applies no selection policy of its own. Its caller has already chosen an exact version, whether a person reading `outdated` or Dependabot applying its own filters. This mirrors [`cargo update <spec> --precise <version>`](https://doc.rust-lang.org/cargo/commands/cargo-update.html), [`go get <module>@<version>`](https://go.dev/ref/mod#go-get), [`npm install <package>@<version>`](https://docs.npmjs.com/cli/v11/commands/npm-install/), and [`dotnet package add <package> --version <version>`](https://learn.microsoft.com/en-us/dotnet/core/tools/dotnet-package-add). It's also Dependabot's own model: one dependency moves to one version across every file that requires it.
 
@@ -224,7 +276,11 @@ Traversal covers local source and configuration only, not the contents of publis
 
 #### Version sources
 
-**Artifacts.** Bicep's registry code lists tags in the resolved repository, using the configured registry and credentials. Never assume a public index: an alias named `public` can point to a mirror. Tags that compare as SemVer are candidates; other tags make the occurrence unsupported. This is the comparison [`use-recent-module-versions`](https://github.com/Azure/bicep/pull/14309) already uses, but that rule reads a cached index of public modules, so we'll reuse its comparison with live tags rather than its lookup. A reference that a mock or [redirect](https://github.com/Azure/bicep-reps/blob/main/active/0022-artifact-aliases-and-redirects.md) resolves to a local file gets no registry versions; Bicep follows the local file instead. Template Specs and digest references are reported as unsupported.
+**Artifacts.** Bicep's registry code lists tags in the resolved repository, using the configured registry and credentials. Never assume a public index: an alias named `public` can point to a mirror. Strict SemVer tags are candidates, including prereleases. Ignore other available tags; if the currently referenced tag is not strict SemVer, report that occurrence as unsupported.
+
+Extract strict SemVer parsing and precedence comparison from [`use-recent-module-versions`](https://github.com/Azure/bicep/pull/14309), not its candidate-selection policy or cached public-module lookup. Its `GetMoreRecentModuleVersions` currently uses strict `SemVersion.Parse` on available versions and does not filter prereleases. Live registry tags are arbitrary, so the shared parser must use `TryParse` rather than throw on an unrelated non-SemVer tag. Keep the linter's existing results unchanged; the human table and Dependabot apply their own prerelease policies on top of the shared comparison.
+
+A reference that a mock or [redirect](https://github.com/Azure/bicep-reps/blob/main/active/0022-artifact-aliases-and-redirects.md) resolves to a local file gets no registry versions; Bicep follows the local file instead. Template Specs and digest references are reported as unsupported.
 
 Private registries rely on Dependabot's existing registry credentials and proxy. That needs an end-to-end test in the packaged updater before we claim support. An authentication failure is an error, never a fallback to a public registry.
 
@@ -239,19 +295,19 @@ Dependabot's [`cooldown`](https://docs.github.com/en/code-security/reference/sup
 
 #### Bicep CLI bootstrap
 
-The updater always starts with the latest Bicep CLI from the CDN, then switches to the project's pinned version when there is one. This happens in the updater's file parser step, described under [Dependabot integration](#dependabot-integration):
+The updater always starts with the latest Bicep CLI from the CDN. `bicep-cli` jobs stay on that version, since their job is to find newer CLI releases; artifact jobs switch to the project's pinned version when needed. This happens in the updater's file parser step, described under [Dependabot integration](#dependabot-integration):
 
-1. Run the latest CLI's `bicep dependency outdated --kind <kind> --output-format json` on the entrypoints. Its `bicep` block reports the effective [`bicep.version`](https://github.com/Azure/bicep-reps/blob/main/active/0000-bicep-version-pinning.md) constraint across every reached file, whether the running CLI satisfies it, and the newest CDN release that does. Resolving the pin reads configuration only, and `outdated` reports an unsatisfied pin in this block rather than failing on it, so the latest CLI can always get this far.
-2. If the running CLI satisfies the constraint, or there's no constraint, use its results.
+1. Run the latest CLI's `bicep dependency outdated --kind <kind> --format json` on all entrypoints. Its `bicep` block reports the effective [`bicep.version`](https://github.com/Azure/bicep-reps/blob/main/active/0011-bicep-version-pinning.md) constraints across every reached file, whether the running CLI satisfies them, and the newest CDN release that does. An unsatisfied but resolvable pin does not itself fail discovery; the operation must bypass compiler-version validation to report this handoff. Configuration, pin-resolution, and lookup failures still produce errors as specified above. A nonzero exit fails the job rather than selecting a compiler from a partial inventory, except for the combined-invocation pin-resolution retry described under [Dependabot integration](#dependabot-integration).
+2. For `bicep-cli` jobs, or if the running CLI satisfies all constraints or there's no constraint, use its results.
 3. Otherwise, if the pinned release has these operations, download `downloadUrl` and rerun with that version. The download logic is the same as `BicepInstaller`'s, and the `outdated` output is how the CLI shares it with an updater that isn't written in .NET.
 4. If the pinned release is too old to have these operations, see [pins older than these operations](#pins-older-than-these-operations-open).
-5. If reached files declare constraints no single release satisfies, the job fails with that conflict rather than guessing.
+5. Conflicting pins or no matching published release fail step 1 with the defined JSON error and no download target. Either failure persisting within a single entrypoint fails the job; the updater never guesses a compiler.
 
-Running the pinned version means the project is read by the compiler it was written for, and that `CompilerVersionValidator` doesn't reject the project for running the wrong compiler. Unlike the entrypoint-only lookup that the version pinning REP describes for AzCLI, step 1 considers every reached file. The `bicep-cli` ecosystem itself always uses the latest CLI, since its job is to find newer releases.
+Running the pinned version means the project is read by the compiler it was written for, and that `CompilerVersionValidator` doesn't reject the project for running the wrong compiler. The CLI-pin update operation must also bypass compiler-version validation so `bicep-cli` jobs can edit an unsatisfied pin using the latest CLI. Unlike the entrypoint-only lookup that the version pinning REP describes for AzCLI, step 1 considers every reached file.
 
 #### Pins older than these operations (open)
 
-A repository can pin a Bicep release that predates these operations, so step 3 has no pinned CLI to switch to. The design review leaned toward letting Dependabot fall back to the latest CLI with a warning, rather than failing the job, so that the dependency pull request can still be generated. This needs confirming before the REP is approved.
+A repository can pin a Bicep release that predates these operations, so step 3 has no pinned CLI to switch to. The design review leaned toward letting Dependabot fall back to the latest CLI with a warning, rather than failing the job, so that the dependency pull request can still be generated. This needs confirming before the REP is approved. Confirming that fallback also requires a way for artifact `update` to bypass compiler-version validation for the old pin; the discovery and CLI-pin update exceptions alone are not sufficient.
 
 The case for falling back: the projects with the oldest pins are often the ones that most need updates, and a failed job leaves them none. In the initial scope, a newer CLI sees the same artifact tags and CDN releases a pinned one would, because neither depends on the compiler's version; that wouldn't hold for resources, whose versions come from each release's type catalog. The risk is that a newer CLI reads the project differently from the pinned compiler, for example by resolving configuration under newer rules. The warning would appear in the job log, and in the pull request if Dependabot supports surfacing it there. The alternative is to fail with a clear error naming the minimum supported pin.
 
@@ -284,14 +340,16 @@ updates:
 A single `bicep` updater image handles every Bicep `package-ecosystem` value and routes them internally, sharing the CLI bootstrap, process runner, and JSON adapter. Following [Dependabot's new ecosystem guide](https://github.com/dependabot/dependabot-core/blob/main/NEW_ECOSYSTEMS.md):
 
 - **File fetcher** clones the repository, as several existing ecosystems do, so Bicep can follow references and `extends` chains without the updater parsing them first. The entrypoints are the `.bicep` and `.bicepparam` files directly in `directory`; `directories` adds more. They select where analysis starts, not the edge of the graph.
-- **File parser** downloads the latest CLI from the CDN and runs the [bootstrap](#bicep-cli-bootstrap): `bicep dependency outdated --kind <kind>` with `--exclude` for each `exclude-paths` entry, then a rerun with the pinned CLI if the `bicep` block calls for one. It records which CLI produced the final results and maps each dependency to a Dependabot dependency with one requirement per occurrence, carrying `publishedAt` into Dependabot's release metadata. `bicep-cli` jobs skip the switch and always use the latest CLI.
+- **File parser** downloads the latest CLI from the CDN and runs the [bootstrap](#bicep-cli-bootstrap): `bicep dependency outdated --kind <kind> --format json` with separate `--pattern` options for `.bicep` and `.bicepparam` entrypoints in each configured directory. It runs from the repository root, prefixing each pattern with its repository-relative directory, rather than relying on brace expansion or multiple globbing roots. It translates each `exclude-paths` entry from Dependabot's directory semantics into repository-relative `--exclude` patterns. It reruns with the pinned CLI if the `bicep` block calls for one, records which CLI produced the final results, and maps each dependency to a Dependabot dependency with one requirement per occurrence, carrying `publishedAt` into Dependabot's release metadata. `bicep-cli` jobs skip the switch and always use the latest CLI.
 - **Update checker** selects a target version from `versions`, as below.
-- **File updater** runs `bicep dependency update` with the same CLI the parser settled on, passing the canonical `name`, the target, `--from`, and the same exclusions, and returns the changed files.
+- **File updater** runs `bicep dependency update --format json` with the same CLI the parser settled on for the affected entrypoints, passing the canonical `name` with its target version, `--from`, and the same entrypoints and exclusions, and returns the changed files.
+
+If a combined discovery invocation returns `bicep-version-conflict` or `bicep-version-not-found`, the parser discards its inventory and retries each explicit entrypoint separately with the latest CLI, applying bootstrap independently. Either error within one entrypoint's reference closure still fails the job. Otherwise, different entrypoints can use different pinned compilers; the adapter retains the CLI and entrypoint associated with each successful inventory instead of inventing one global resolution. This applies to `bicep-cli` jobs too, except that each retry stays on the latest CLI. Shared occurrences are deduplicated by dependency identity and source location; before each edit, the updater rediscovers the affected entrypoints after any earlier edits, so a shared occurrence already updated is not submitted again with a stale `--from`.
 
 | Ecosystem | Version selection |
 | --- | --- |
-| `bicep-artifacts` | All `versions`, filtered by `allow`/`ignore` (including SemVer update types), prerelease handling, and cooldown where `publishedAt` is known. With no filters, the newest version, matching the module linter. If the newest is ignored, an older permitted version can still be proposed. |
-| `bicep-cli` | CDN releases for exact pins, with cooldown from `published_at`. Range constraints are reported but not edited. |
+| `bicep-artifacts` | All `versions`, filtered by `allow`/`ignore` (including SemVer update types), Dependabot's prerelease handling, and cooldown where `publishedAt` is known. Select the newest permitted version; this need not match the module linter, which does not filter prereleases. If the newest is ignored, an older permitted version can still be proposed. |
+| `bicep-cli` | CDN releases for exact pins, with cooldown from the discovery JSON's `publishedAt`, populated from the CDN's `published_at`. Range constraints are reported but not edited. |
 
 Files reached from an entrypoint are eligible for updates even if they're outside `directory`, unless excluded with `exclude-paths`; excluded files are still read for analysis. This matches how the Terraform and Cargo ecosystems treat reachable local files. A dependency reached from several entrypoints is proposed once. A reference that leaves the repository fails the job, as described under [graph traversal](#following-the-source-and-configuration-graph).
 
@@ -310,13 +368,22 @@ None.
 Consider this repository:
 
 ```text
-bicepconfig.json          { "extends": "./build/bicepconfig.json" }
+bicepconfig.json          Extends build/bicepconfig.json and declares the extension below
 build/bicepconfig.json    { "bicep": { "version": "0.50.0" } }
 infra/main.bicep          module storage '../shared/storage.bicep' = { ... }
 shared/storage.bicep
 ```
 
-`shared/storage.bicep` contains:
+`bicepconfig.json` contains:
+
+```json
+{
+  "extends": "./build/bicepconfig.json",
+  "extensions": { "microsoftGraph": "br:mcr.microsoft.com/bicep/extensions/microsoftgraph/v1.0:0.1.8-preview" }
+}
+```
+
+This is the extension at line 3 in the discovery example. `shared/storage.bicep` contains:
 
 ```bicep
 module sa 'br/public:avm/res/storage/storage-account:0.6.0' = {
@@ -365,7 +432,7 @@ Without Dependabot, a person can run `bicep dependency outdated infra/main.bicep
 ## Rollout plan
 
 1. Coordinate the `dependency` command group with the CLI naming convention proposed in [#33](https://github.com/Azure/bicep-reps/pull/33).
-2. Extract the linters' version lookup and comparison into shared code without changing linter results. This preserves the existing handling of every ARM API version suffix, so a future resource design can build on it; no resource support ships in this rollout.
+2. Extract strict SemVer parsing and precedence comparison into shared code without changing linter results, and reuse registry lookup for live artifact tags. Keep prerelease selection outside that comparison. Preserve the existing resource linter's handling of every ARM API version suffix for any future resource design; no resource support ships in this rollout.
 3. Implement the operations for artifacts and CLI pins, marked experimental in CLI help until the JSON schema stabilizes. Test unsupported references, lookup errors, inherited pins and extension declarations, release dates, and stale `--from` values.
 4. Add the `bicep` updater image to dependabot-core with the `bicep-artifacts` and `bicep-cli` ecosystems, run against a prerelease Bicep build. Open the matching smoke test pull request, including cooldown cases for both ecosystems, and validate end to end against public AVM consumers, such as [Azure/alz-bicep-accelerator](https://github.com/Azure/alz-bicep-accelerator) and [Azure-Samples/azure-search-openai-demo](https://github.com/Azure-Samples/azure-search-openai-demo), then against a private registry before claiming support.
 5. Merge and release the Bicep operations, then merge the updater and enable it in hosted Dependabot with the Dependabot team.
