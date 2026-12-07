@@ -444,12 +444,9 @@ No ARM feature flag or deployment API change is needed. Discovery doesn't deploy
 
 ## Unresolved questions
 
-To resolve through this REP before merging:
-
-- **Reachable files**: Confirm with Dependabot maintainers that updates to reachable files outside `directory` are acceptable for hosted jobs.
-
 To resolve through implementation before stabilization:
 
+- **Reachable files**: `dependabot-core` already clones the full repository and normalizes `../` paths in `DependencyFile#path` (used by ecosystems such as Maven and NuGet), so updating reachable files outside `directory` is well grounded; verify hosted Dependabot service behavior (including cross-directory PR deduplication) with Dependabot maintainers during implementation.
 - **Release dates**: Verify that `publishedAt` reaches Dependabot's cooldown logic for both ecosystems, as a gate in the integration test pull request, and measure the cost of reading artifact manifests on large repositories.
 - **Initial reference coverage**: Artifact versions appear in `module` declarations, compile-time `import ... from 'br:...'`, `.bicepparam` `using 'br:...'`, `extension` declarations, and `extensions` entries in `bicepconfig.json`. The first preview needn't handle all of them; anything not yet handled is reported as `unsupported`, not skipped.
 
