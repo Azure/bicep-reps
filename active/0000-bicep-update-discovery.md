@@ -300,16 +300,16 @@ The updater always starts with the latest Bicep CLI from the CDN. `bicep-cli` jo
 1. Run the latest CLI's `bicep dependency outdated --kind <kind> --format json` on all entrypoints. Its `bicep` block reports the effective [`bicep.version`](https://github.com/Azure/bicep-reps/blob/main/active/0011-bicep-version-pinning.md) constraints across every reached file, whether the running CLI satisfies them, and the newest CDN release that does. An unsatisfied but resolvable pin does not itself fail discovery; the operation must bypass compiler-version validation to report this handoff. Configuration, pin-resolution, and lookup failures still produce errors as specified above. A nonzero exit fails the job rather than selecting a compiler from a partial inventory, except for the combined-invocation pin-resolution retry described under [Dependabot integration](#dependabot-integration).
 2. For `bicep-cli` jobs, or if the running CLI satisfies all constraints or there's no constraint, use its results.
 3. Otherwise, if the pinned release has these operations, download `downloadUrl` and rerun with that version. The download logic is the same as `BicepInstaller`'s, and the `outdated` output is how the CLI shares it with an updater that isn't written in .NET.
-4. If the pinned release is too old to have these operations, see [pins older than these operations](#pins-older-than-these-operations-open).
+4. If the pinned release predates these operations, fail the job with an unsupported-version error naming the minimum Bicep release that includes them; see [pins older than these operations](#pins-older-than-these-operations).
 5. Conflicting pins or no matching published release fail step 1 with the defined JSON error and no download target. Either failure persisting within a single entrypoint fails the job; the updater never guesses a compiler.
 
 Running the pinned version means the project is read by the compiler it was written for, and that `CompilerVersionValidator` doesn't reject the project for running the wrong compiler. The CLI-pin update operation must also bypass compiler-version validation so `bicep-cli` jobs can edit an unsatisfied pin using the latest CLI. Unlike the entrypoint-only lookup that the version pinning REP describes for AzCLI, step 1 considers every reached file.
 
-#### Pins older than these operations (open)
+#### Pins older than these operations
 
-A repository can pin a Bicep release that predates these operations, so step 3 has no pinned CLI to switch to. The design review leaned toward letting Dependabot fall back to the latest CLI with a warning, rather than failing the job, so that the dependency pull request can still be generated. This needs confirming before the REP is approved. Confirming that fallback also requires a way for artifact `update` to bypass compiler-version validation for the old pin; the discovery and CLI-pin update exceptions alone are not sufficient.
+Because `bicep.version` shipped before these operations, a repository can pin a Bicep release that predates `bicep dependency` (so step 3 has no pinned CLI to switch to). In that case, `bicep-artifacts` jobs fail with a clear error naming the minimum supported Bicep release rather than falling back to the latest CLI.
 
-The case for falling back: the projects with the oldest pins are often the ones that most need updates, and a failed job leaves them none. In the initial scope, a newer CLI sees the same artifact tags and CDN releases a pinned one would, because neither depends on the compiler's version; that wouldn't hold for resources, whose versions come from each release's type catalog. The risk is that a newer CLI reads the project differently from the pinned compiler, for example by resolving configuration under newer rules. The warning would appear in the job log, and in the pull request if Dependabot supports surfacing it there. The alternative is to fail with a clear error naming the minimum supported pin.
+`bicep-cli` jobs are unaffected because they always run on the latest CLI. A repository with `bicep-cli` enabled and an exact `bicep.version` pin still gets a pull request to update it, which unblocks `bicep-artifacts` once merged; a version range capped below the minimum supported release (such as `~0.48`) must be widened manually, and the unsupported-version error should say so. Failing on unsupported pins honors the repository's explicit compiler constraint, avoids adding a compiler-version validation bypass to artifact `update`, and stays consistent if `bicep-resources` is added later (where the compiler version determines the type catalog).
 
 #### Resource API versions (deferred)
 
@@ -397,7 +397,7 @@ resource legacy 'Microsoft.Storage/storageAccounts@2025-01-01' existing = {
 
 With the `dependabot.yml` above:
 
-1. The `bicep-artifacts` job starts with the latest CLI, finds the `0.50.0` pin through the root configuration's `extends`, downloads `0.50.0`, and reruns `outdated` with it. If the pin were older than the first release with these operations, this step would follow whichever [old-pin behavior](#pins-older-than-these-operations-open) is confirmed.
+1. The `bicep-artifacts` job starts with the latest CLI, finds the `0.50.0` pin through the root configuration's `extends`, downloads `0.50.0`, and reruns `outdated` with it. If the pin were older than the first release with these operations, this step would fail with an error naming the minimum supported release; the `bicep-cli` job below would still propose updating the pin.
 2. `outdated` follows `infra/main.bicep` to `shared/storage.bicep`, outside `/infra`, and reports every newer tag through `0.33.1`, each with its publication date.
 3. Dependabot selects `0.33.1` and runs `bicep dependency update infra/main.bicep 'br:mcr.microsoft.com/bicep/avm/res/storage/storage-account:0.33.1' --from 0.6.0`. Only the tag in `shared/storage.bicep` changes, and it keeps its `br/public:` spelling.
 4. The `bicep-cli` job proposes `bicep@0.51.0`, editing `build/bicepconfig.json`, where the pin is declared.
@@ -410,7 +410,7 @@ Without Dependabot, a person can run `bicep dependency outdated infra/main.bicep
 - **Separate ecosystems mean separate opt-ins.** Users enable and document each one. This is what keeps compiler or (eventually) resource changes from appearing in an existing artifact job, and the single updater image keeps the implementation cost close to one ecosystem.
 - **One edit can reach outside `directory`.** Following the graph can update a shared file used by several deployments. Pull requests show every changed file, and `exclude-paths` keeps files read-only.
 - **The JSON output becomes a compatibility commitment.** Bicep must version and maintain it. In exchange, Dependabot doesn't need a Ruby Bicep parser or an unsupported compiler library API.
-- **The bootstrap costs a download per job and depends on the CDN.** It's needed for the analysis to run on the project's pinned compiler, and very old pins still need a [defined behavior](#pins-older-than-these-operations-open).
+- **The bootstrap costs a download per job and depends on the CDN.** It's needed for the analysis to run on the project's pinned compiler, and repositories pinned to a release older than these operations must update their pin (which `bicep-cli` can propose for exact pins; ranges capped below the minimum must be widened manually) before `bicep-artifacts` jobs can run.
 - **Deferring resources leaves [#8324](https://github.com/Azure/bicep/issues/8324) open.** Its long-standing request goes unanswered for now, in exchange for not automating changes whose deployment risk we haven't measured.
 
 ## Alternatives
@@ -429,6 +429,8 @@ Without Dependabot, a person can run `bicep dependency outdated infra/main.bicep
 
 **Have Bicep switch versions itself.** Go's [`toolchain` directive](https://go.dev/doc/toolchain) and rustup's [`rust-toolchain.toml`](https://rust-lang.github.io/rustup/overrides.html#the-toolchain-file) download and run the pinned compiler automatically. Bicep could do the same for every command, which would help CI and AzCLI as well as Dependabot. That's a broader change to the version pinning design and isn't needed here. If Bicep gains it later, steps 2 and 3 of the bootstrap collapse into Bicep.
 
+**Fall back to the latest CLI for old pins.** When a pin predates `bicep dependency`, Dependabot could run `bicep-artifacts` on the latest CLI with a warning so those repositories still get artifact pull requests immediately. That ignores the repository's explicit pin (risking newer configuration or parsing rules reading the project differently), requires a compiler-version validation bypass on artifact `update`, and wouldn't generalize to future resource updates whose type catalog depends on the compiler version. Because `bicep-cli` already runs on the latest CLI and can propose updating exact pins (while capped ranges can be widened manually), failing `bicep-artifacts` with the minimum supported version is cleaner.
+
 ## Rollout plan
 
 1. Coordinate the `dependency` command group with the CLI naming convention proposed in [#33](https://github.com/Azure/bicep-reps/pull/33).
@@ -444,7 +446,6 @@ No ARM feature flag or deployment API change is needed. Discovery doesn't deploy
 
 To resolve through this REP before merging:
 
-- **Old pins**: Confirm that Dependabot falls back to the latest CLI with a warning, as the design review leaned, rather than failing; see [pins older than these operations](#pins-older-than-these-operations-open).
 - **Reachable files**: Confirm with Dependabot maintainers that updates to reachable files outside `directory` are acceptable for hosted jobs.
 
 To resolve through implementation before stabilization:
@@ -460,4 +461,4 @@ To resolve through implementation before stabilization:
 - Automatic compilation, deployment validation, or merging.
 - Bicep automatically switching to a pinned version for all commands.
 
-_Drafted by Copilot with GPT-6 Sol, Claude Opus 5.5, and GPT-6.1 Sol._
+_Drafted by Copilot with GPT-6 Sol, Claude Opus 5.5, GPT-6.1 Sol, and Gemini 4 Neon._
