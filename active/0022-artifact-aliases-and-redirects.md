@@ -590,6 +590,24 @@ oci:mcr.microsoft.com/bicep/extensions/microsoftgraph/v1.0:1.0.0
 
 If the substituted file does not exist, resolution fails. Bicep does not search for another matching file.
 
+#### Redirect key spellings
+
+A redirect key can use any reference spelling, including the legacy `br:`, `br/public:`, `br/<alias>:`, and `ts/<alias>:` forms, so a project can adopt redirects without first changing its source. A key matches references written the same way. An `oci:`, `br:`, or `ts:` key also matches every spelling of the same artifact through its canonical identity. Because `br:` is another spelling of `oci:`, a `br:` key is treated exactly like its `oci:` form; otherwise it would match only references written with `br:` and silently miss `br/public:` and alias references to the same artifact. A `br:` key and an `oci:` key that differ only in the scheme are the same key, and both being declared is reported as an ambiguous redirect.
+
+```json
+{
+  "artifacts": {
+    "redirects": {
+      "oci:mcr.microsoft.com/bicep/avm/res/{...path}:{tag}": "./avm/res/{path}/main.bicep"
+    }
+  }
+}
+```
+
+With the default `avm` alias location, this key redirects the legacy `br/public:avm/res/network/virtual-network:0.7.2`, `br:mcr.microsoft.com/bicep/avm/res/network/virtual-network:0.7.2`, `avm::res/network/virtual-network:0.7.2`, and `oci:mcr.microsoft.com/bicep/avm/res/network/virtual-network:0.7.2` alike. A key written as `br/public:avm/res/{...path}:{tag}` would instead redirect only references written with `br/public:`. Scheme-qualified alias forms other than `br/<alias>:` and `ts/<alias>:`, such as `oci/<alias>:`, are invalid keys, as they are invalid references.
+
+An invalid key is reported once per Bicep file, as an error that fails the build. The other entries still apply, so references keep resolving instead of each reporting the same configuration error. An invalid target is reported only when its key is selected.
+
 #### Template Spec redirects
 
 A Template Spec reference can redirect to a local implementation:
@@ -694,11 +712,11 @@ Redirects can target either the spelling used in source or the canonical artifac
 
 For registry artifacts, the canonical identity uses the `oci:` spelling even when the source used `br`, `br/public`, or an alias. Source-spelling matches take precedence so a project can override one intentional spelling without affecting another alias that expands to the same location. Canonical matches allow one redirect to cover legacy, fully qualified, and alias references that identify the same artifact.
 
-For Template Specs, the canonical identity uses the fully qualified `ts:` spelling even when the source uses `ts/<alias>:` or a new artifact alias. For local artifacts, the canonical identity is the normalized local path. A source-spelling redirect remains preferable for portable local references because an absolute normalized path is machine-specific.
+For Template Specs, the canonical identity uses the fully qualified `ts:` spelling even when the source uses `ts/<alias>:` or a new artifact alias. Local artifacts have no canonical identity: an absolute normalized path is machine-specific, so `file:` and file-alias references are matched only by their source spelling.
 
-A source-spelling entry in `artifacts.redirects` can therefore override a broader `moduleAliasesMock` mapping intentionally. When no source-spelling redirect matches, `moduleAliasesMock` retains its existing behavior and stops further alias expansion or canonical redirect matching for that reference.
+A source-spelling entry in `artifacts.redirects` can therefore override a broader `moduleAliasesMock` mapping intentionally: a `br/<alias>:` key wins over a `moduleAliasesMock` entry for the same alias. When no source-spelling redirect matches, `moduleAliasesMock` retains its existing behavior and stops further alias expansion or canonical redirect matching for that reference. When both a source-spelling key and a canonical key fit a reference, they never conflict: the source-spelling key wins, and canonical matching does not run.
 
-If equally specific capture patterns match the same reference in the same matching phase, configuration validation fails rather than depending on declaration order.
+If equally specific capture patterns match the same reference in the same matching phase, resolving that reference fails with an error that names the reference and the matching keys, rather than depending on declaration order. The error is reported where the reference is resolved, not as a configuration error: configuration diagnostics apply to every file that uses the configuration, and most overlapping patterns never match a real reference.
 
 ```json
 {
@@ -715,7 +733,13 @@ The exact reference `avm::res/storage/storage-account:0.32.1` uses `./overrides/
 
 #### Build disclosure and cache behavior
 
-When a redirect is applied, Bicep emits the configurable `artifact-redirect` analyzer diagnostic once per redirected artifact during a compilation. The diagnostic identifies both the source artifact reference and the resolved local path, making the substitution visible in ordinary builds. Its default level is `warning`.
+When a redirect is applied, Bicep emits the configurable `artifact-redirect` analyzer diagnostic on each redirected reference. The diagnostic shows the reference as written, the resolved local path, the matching key, and the configuration file that declares it, making the substitution visible in ordinary builds. For example:
+
+```text
+"br/public:avm/res/network/virtual-network:0.7.2" was redirected to the local file "avm/res/network/virtual-network/main.bicep" by "oci:mcr.microsoft.com/bicep/avm/res/{...path}:{tag}" in "bicepconfig.json".
+```
+
+Reporting each reference keeps suppression precise and discloses every spelling that a canonical key redirects. Its default level is `warning`.
 
 The rule uses the existing analyzer configuration and supports the standard `error`, `warning`, `info`, and `off` levels:
 
@@ -733,14 +757,16 @@ The rule uses the existing analyzer configuration and supports the standard `err
 }
 ```
 
-Setting the level to `error` prohibits redirects: Bicep can resolve the redirect to produce useful diagnostics, but the compilation fails and does not emit a successful output artifact. Setting the level to `info` retains non-warning disclosure, while `off` suppresses the diagnostic without changing redirect resolution. An individual occurrence can use the standard suppression directive:
+Setting the level to `error` prohibits redirects: Bicep can resolve the redirect to produce useful diagnostics, but the compilation fails and does not emit a successful output artifact. Setting the level to `info` retains non-warning disclosure, while `off` suppresses the diagnostic without changing redirect resolution. An individual reference can use the standard suppression directive, which suppresses only that reference:
 
 ```bicep
 #disable-next-line artifact-redirect
 module storage 'avm::res/storage/storage-account:0.32.1'
 ```
 
-Applied redirects remain visible in verbose CLI output even when the analyzer diagnostic is suppressed. Diagnostic suppression affects presentation and build policy, not resolution or provenance metadata.
+Applied redirects remain visible in verbose CLI output, once per redirected artifact in a compilation, even when the analyzer diagnostic is suppressed or the linter is disabled. Diagnostic suppression affects presentation and build policy, not resolution or provenance metadata.
+
+`bicep publish` never redirects its target, and it fails if any dependency of the published module was redirected, whatever the `artifact-redirect` level, so local overrides never reach a registry. To publish from a folder whose configuration declares redirects, keep the shared settings in a base configuration without redirects, have `bicepconfig.json` extend it and add the redirects, and publish with `--config` pointing at the base configuration. A configuration cannot remove redirects it inherits, so the configuration without redirects must be the base.
 
 Redirected content bypasses the registry restore cache and must never be stored under the source artifact's remote identity. The local file remains a dependency of the compilation so changes invalidate incremental build results. This proposal does not introduce a lock file. If Bicep later introduces an artifact lock file or resolution manifest, redirected entries should record the source identity, resolved local path, declaring configuration file, and local content digest rather than presenting the source as a successfully restored remote artifact.
 
@@ -791,6 +817,8 @@ and for digest references as:
   }
 }
 ```
+
+These keys win over the `moduleAliasesMock.br.company` entry, which can then be removed. A canonical key such as `oci:contoso.azurecr.io/bicep/modules/{...path}:{tag}`, where `moduleAliases.br.company` points to `contoso.azurecr.io` with the module path `bicep/modules`, covers `br:`, `oci:`, and artifact-alias spellings of the same modules. It covers `br/company:` references only after the mock entry is removed, because a matching mock applies before canonical keys.
 
 The two mechanisms are not reinterpreted as identical configuration. In particular, `moduleAliasesMock` retains its existing support for absolute roots and its existing diagnostics. Merely adopting a Bicep version that implements this proposal does not cause an existing module alias mock to emit the new `artifact-redirect` diagnostic. That diagnostic applies when `artifacts.redirects` selects the local file.
 
@@ -927,6 +955,14 @@ The configuration schema and compiler report this as an invalid predefined-alias
 
 #### Backward compatibility guarantees
 
+This proposal uses three terms for reference forms:
+
+| Term | Forms | Meaning |
+|---|---|---|
+| Preferred | `oci:`, `ts:`, `file:`, `<alias>::` | What documentation, samples, and completions lead with. |
+| Legacy | `br:`, `br/public:`, `br/<alias>:`, and `ts/<alias>:` with `moduleAliases` | Supported permanently. They are never removed and never produce migration or deprecation warnings. |
+| Deprecated | `moduleAliasesMock` | Superseded by `artifacts.redirects`. It keeps working without warnings under this proposal, and only a future REP may remove it. |
+
 - Existing `br/public:` references continue to resolve unchanged.
 - Existing fully qualified `br:` references continue to resolve unchanged.
 - Existing `br/<alias>:` references continue to use `moduleAliases.br` configuration.
@@ -948,7 +984,9 @@ Deprecating `moduleAliases` requires a separate REP. Before marking `moduleAlias
 - Rewrite affected source references while preserving fully qualified artifact identity.
 - Support repository-wide validation so an old alias is not removed while references to it remain.
 
-Only after this tooling is published and users have an adoption period should a future REP consider marking `moduleAliases` as deprecated in the configuration schema. That REP must define the deprecation timeline, editor and CLI diagnostics, treatment of `br/<alias>:`, and any eventual removal criteria. The predefined `br/public:` alias is unaffected by the absence or deprecation of user-defined `moduleAliases`.
+Only after this tooling is published and users have an adoption period should a future REP consider marking `moduleAliases` as deprecated in the configuration schema. That REP must define the deprecation timeline and editor and CLI diagnostics.
+
+The legacy reference syntax is not subject to that REP: `br:`, `br/public:`, `br/<alias>:`, and `ts/<alias>:` are supported permanently. A future REP can only deprecate the `moduleAliases` configuration that `br/<alias>:` and `ts/<alias>:` read, not the reference syntax itself, and the predefined `br/public:` alias is unaffected by the absence or deprecation of user-defined `moduleAliases`. Only `moduleAliasesMock` may be removed.
 
 ### Client side changes
 
@@ -962,11 +1000,13 @@ The Bicep CLI, compiler, language server, configuration schema, and artifact dis
 - Provide the predefined `mar` and `avm` aliases, allow their OCI locations to be overridden, and reject overrides that change their type.
 - Apply `artifacts.redirects` before loading an artifact.
 - Match redirects against source spelling before canonical identity, without restoring the artifact during alias expansion.
-- Implement the configurable `artifact-redirect` analyzer rule with a default level of `warning` and disclose applied redirects in verbose CLI output.
+- Implement the configurable `artifact-redirect` analyzer rule with a default level of `warning`, reported on each redirected reference, and disclose applied redirects in verbose CLI output.
+- Accept redirect keys in any reference spelling, and treat a `br:` key as its `oci:` form.
+- Fail `bicep publish` when a dependency of the published module was redirected.
 - Keep redirected local content out of the registry restore cache.
 - Resolve artifact references from both direct extension declarations and values in the existing `extensions` configuration map.
 - Load fully qualified local module and extension files.
-- Resolve local artifact references passed to compile-time file-loading functions, including `loadTextContent`, `loadJsonContent`, `loadYamlContent`, and `loadFileAsBase64`.
+- Resolve local artifact references passed to compile-time file-loading functions, including `loadTextContent`, `loadJsonContent`, `loadYamlContent`, `loadFileAsBase64`, and (without redirects) `loadDirectoryFileInfo`.
 - Preserve existing `br` and `moduleAliases` behavior.
 - Produce diagnostics for invalid aliases, ambiguous redirects, invalid capture patterns, invalid local targets, and missing local artifacts.
 - Ensure editor navigation, completion, restore, build, and publish-related experiences understand the new reference forms where applicable.
@@ -1005,7 +1045,7 @@ The Bicep source does not change between production and development.
 
 ## Tradeoffs
 
-- Supporting both legacy and new artifact-reference models expands the language and configuration surface area. Bicep must maintain `moduleAliases`, `moduleAliasesMock`, and the new model because this proposal does not require migration or deprecate the existing forms.
+- Supporting both legacy and new artifact-reference models expands the language and configuration surface area. Bicep must maintain `moduleAliases`, `moduleAliasesMock`, and the new model because this proposal does not require migration or remove the existing forms.
 - As with existing `moduleAliases`, artifact aliases trade source-level location visibility for shorter references and location changes without source edits. This proposal extends that existing indirection to additional artifact types. Predefined `mar` and `avm` aliases can also resolve through a configured OCI mirror, although their artifact type cannot be changed.
 - Local artifacts and redirects improve development workflows at the cost of registry-backed immutability and reproducibility. Redirect disclosure, direct dependency tracking, package validation, and exclusion from the remote cache reduce the risk of mistaking local content for a restored artifact.
 
@@ -1039,7 +1079,7 @@ Consumers can replace artifact references with relative paths while developing. 
 
 ## Rollout plan
 
-This additive client-side feature does not require an experimental feature flag or backend rollout. It will ship in a regular Bicep release after implementation, documentation, and automated tests are complete. Tests will cover parsing and configuration validation, artifact resolution, redirects and captures, cross-platform local paths, language-server behavior, and backward compatibility for existing `br`, `ts`, `moduleAliases`, and `moduleAliasesMock` references. Module alias mock compatibility tests will include tags, digests, nested repository paths, relative and absolute roots, and precedence when both mechanisms match. Post-release bugs will be handled through the normal Bicep issue and servicing process.
+This client-side feature ships behind the `artifactAliasesAndRedirects` experimental feature flag while it is implemented in stages, so users can try it and give feedback before it becomes the default. With the flag off, behavior and diagnostics match the release before this proposal. The flag is removed, and the feature ships in a regular Bicep release, once implementation, documentation, and automated tests are complete. No backend rollout is required. Tests will cover parsing and configuration validation, artifact resolution, redirects and captures, cross-platform local paths, language-server behavior, and backward compatibility for existing `br`, `ts`, `moduleAliases`, and `moduleAliasesMock` references. Module alias mock compatibility tests will include tags, digests, nested repository paths, relative and absolute roots, and precedence when both mechanisms match. Post-release bugs will be handled through the normal Bicep issue and servicing process.
 
 ## Unresolved questions
 
@@ -1047,7 +1087,7 @@ No unresolved question blocks the functional design. Diagnostic codes and final 
 
 ## Out of scope
 
-- Deprecating or removing `moduleAliases`, `moduleAliasesMock`, `br/<alias>:`, or `ts/<alias>:` references. A separate REP must define migration tooling, schema deprecation, diagnostics, timelines, and removal criteria. The predefined `br/public:` alias remains supported independently of user-defined `moduleAliases`.
+- Deprecating `moduleAliases` or removing `moduleAliasesMock`. A separate REP must define migration tooling, schema deprecation, diagnostics, timelines, and removal criteria. The legacy `br:`, `br/public:`, `br/<alias>:`, and `ts/<alias>:` reference forms are supported permanently. The predefined `br/public:` alias remains supported independently of user-defined `moduleAliases`.
 - Defining environment-specific configuration discovery, selection, inheritance, or merging. That behavior requires a separate REP.
 - Defining inheritance for extension configuration or declarations. Extension inheritance is related because inherited extension declarations would make it easier to redirect extensions to local packages consistently across a repository without repeating configuration, but it will be addressed separately.
 - Redirecting one remote artifact reference to another remote artifact. A future proposal may introduce the explicit `artifacts.allowUnsafeRemoteArtifactRedirects` opt-in, but this setting is not part of the current design.
