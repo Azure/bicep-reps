@@ -5,23 +5,23 @@ Start Date: 2025-01-23
 Feature Status: Public
 ---
 
-# Formalize handling of "scope" 
+# Formalize handling of "scope"
 
 ## Summary
 
-Introduce a more well-defined concept of scope into the ARM Template language to simplify Bicep code generation, and allow us to tackle complex edge cases.
+Introduce structured `@scope` and `@parent` resource properties, together with duck-typed scope values and `resourceInfo()` resource references, into the ARM Template language. This simplifies Bicep code generation and enables previously difficult scenarios such as conditional scopes and parents.
 
 ## Motivation
 
-Bicep improved upon ARM Templates by offering a stronger concept of "scope", by validating many of the restrictions imposed by the deployment engine, and generating correct syntax in places where it was previously difficult. In the early days of Bicep, it was very difficult to evolve the underlying JSON language, and so much of this functionality had to be implemented in the compiler. This works well enough for simple cases, but breaks down when we have to do more complex analysis and transformation of values at compile time (see https://github.com/Azure/bicep/issues/1876 for example of an issue which is complex to fix). In addition, the complexity and number of edge cases becomes exponentially worse when layered with other similar features, and so this reduces our velocity for adding new features (for example, loops are in a very similar position, where bug fixes and feature work are extremely complex).
+Bicep improved upon ARM Templates by offering a stronger concept of "scope", validating many of the restrictions imposed by the deployment engine and generating correct syntax in places where it was previously difficult. In the early days of Bicep, evolving the underlying JSON language was difficult, so much of this functionality had to be implemented in the compiler. This works well enough for simple cases, but breaks down when the compiler has to analyze and rewrite complex expressions at compile time (for example, https://github.com/Azure/bicep/issues/1876). The complexity and number of edge cases grow rapidly when layered with other features such as loops and conditions, reducing velocity for bug fixes and new capabilities.
 
-Now that we have a much more well-defined mechanism for evolving the Template language using language versions, I am proposing we revisit this, and introduce a more standardized "scope" capability, to simplify the code generation that Bicep has to do.
+Now that we have a well-defined mechanism for evolving the ARM Template language via language versions, this proposal introduces standardized scope and parent primitives in Template JSON so Bicep can emit expressions directly rather than reconstructing resource IDs, qualified names, and legacy scope properties at compile time.
 
-This also may simplify some of the work needed to implement https://github.com/Azure/bicep/issues/2246, because the handling of scope added complexity to this feature.
+This also simplifies work needed to implement https://github.com/Azure/bicep/issues/2246, where scope handling adds significant complexity.
 
-A non-exhaustive list of other issues this MAY allow us to address or make progress on:
-* https://github.com/Azure/bicep/issues/2246
+Other issues this may help address or unblock:
 * https://github.com/Azure/bicep/issues/1876
+* https://github.com/Azure/bicep/issues/2246
 * https://github.com/Azure/bicep/issues/3542
 * https://github.com/Azure/bicep/issues/947
 * https://github.com/Azure/bicep/issues/788
@@ -38,75 +38,40 @@ A non-exhaustive list of other issues this MAY allow us to address or make progr
 
 ## Detailed design
 
-The design centers on avoiding "magic" in the compiler, and instead depend on [duck typing](https://en.wikipedia.org/wiki/Duck_typing): the deployment engine resolves `@scope` and `@parent` from ordinary expressions, so Bicep can emit the user's expression rather than reconstructing resource IDs and names at compile time.
+Instead of statically analyzing scope and parent expressions in the Bicep compiler and rewriting them into `resourceId()`, `format()`, and legacy scope properties, the deployment engine accepts ordinary expressions that evaluate to objects with an expected shape ([duck typing](https://en.wikipedia.org/wiki/Duck_typing)).
 
-Everything below is gated behind experimental template language versions (`2.1-experimental` and `2.2-experimental`), and is only supported for templates using symbolic names. Templates using other language versions behave exactly as before.
+In the prototype, everything below is gated behind the experimental template language versions (`2.1-experimental` and `2.2-experimental`), and requires symbolic names. For GA, it will ship in a new language version requiring symbolic names; templates using existing language versions behave exactly as before.
 
 ### Scope type
 
-We define a "scope" as having the following type signature, represented in Bicep:
+A scope value has the following shape, represented in Bicep:
 ```bicep
 @discriminator('scopeType')
 type ResourceScope = {
   scopeType: 'tenant'
 } | {
   scopeType: 'managementGroup'
-  managementGroupId: string
+  managementGroupId: string // short management group name (not full ARM ID)
 } | {
   scopeType: 'subscription'
-  subscriptionId: string
+  subscriptionId: string // subscription GUID
 } | {
   scopeType: 'resourceGroup'
-  subscriptionId: string
-  resourceGroup: string
+  subscriptionId: string // subscription GUID
+  resourceGroup: string // resource group name (not full ARM ID)
 } | {
   scopeType: 'extension'
-  resourceId: string
+  resourceId: string // full ARM resource ID
 }
 ```
 
-The discriminator is `scopeType` rather than `type`, because `resourceGroup()` and `managementGroup()` already return a `type` property containing the ARM resource type. It is matched case-sensitively. Required properties must be non-empty strings; additional properties are permitted, so values returned by functions can be used directly.
+* The discriminator is `scopeType` rather than `type`, because `resourceGroup()` and `managementGroup()` already return a `type` property containing the ARM resource type.
+* Property names follow standard ARM case-insensitivity, while the `scopeType` value (`'tenant'`, `'managementGroup'`, `'subscription'`, `'resourceGroup'`, `'extension'`) is matched case-sensitively.
+* Required properties must be non-empty strings. Additional properties are permitted so values returned by functions can be passed directly.
 
-### Changes to Template JSON
+### Resource references (`resourceInfo()`)
 
-#### `@scope`
-A new resource property `@scope`, which takes a value of the type above, or a language expression that evaluates to one:
-```jsonc
-"managedEnv": {
-  "type": "Microsoft.App/managedEnvironments",
-  "apiVersion": "2022-03-01",
-  "@scope": "[resourceGroup('otherRg')]",
-  "name": "env"
-  // other properties omitted
-}
-```
-
-* `@scope` cannot be combined with the legacy `scope`, `subscriptionId` or `resourceGroup` properties.
-* The value is evaluated at the start of the deployment (the same constraints as a resource's `name`, so runtime functions such as `reference()` are not permitted), and is then validated strictly against the type above.
-* The resource ID (and `resourceInfo()` output) is derived from the resolved scope. This also applies to `existing` resources, so an `existing` resource group declared with `@scope` can itself be used as a scope.
-* For deployments (modules), an `extension` scope is invalid, and `location` is required outside of resource group scope - the same rules as the legacy properties.
-
-#### `@parent`
-A new resource property `@parent` for child resources. Its value is a reference to the parent resource (see below), or an expression that evaluates to one. A child declared with `@parent` declares only its own name segment in `name`, and its full type in `type`:
-```jsonc
-"subnet": {
-  "type": "Microsoft.Network/virtualNetworks/subnets",
-  "apiVersion": "2024-01-01",
-  "@parent": "[resourceInfo('vnet')]",
-  "name": "subnet"
-}
-```
-
-* The value is evaluated at the start of the deployment, and must evaluate to an object whose `id` matches a resource declared in the template (compared case-insensitively). The parent's type must be the child's type minus its last segment.
-* The child derives its scope from its parent, so `@parent` cannot be combined with `@scope`, `scope`, `subscriptionId` or `resourceGroup`.
-* The child's resource ID is `<parent id>/<last type segment>/<name>`.
-* The parent may be a disabled (`condition: false`) resource, because it may already exist. This matches Bicep's behavior today for children of conditional parents.
-
-#### Implicit dependencies
-The resource that `@parent` resolves to, and the template resource that `@scope` resolves to (a declared resource group, management group, or extended resource), are added as implicit dependencies. As in Bicep today, `existing` and disabled resources are never implicit dependencies. Because dependencies are added after resolution, a conditional parent or scope only depends on the branch that was selected, so Bicep no longer needs to emit `dependsOn` for every branch.
-
-### Formalized definition of how to represent a symbolic reference
-The output of `resourceInfo('symbolicName')` is the representation of a "reference to a resource". It already includes `id`, `name`, `type` and `apiVersion`, and with this proposal it additionally includes the scope properties described below, so it can be used directly as a value for either `@scope` or `@parent`:
+The output of `resourceInfo('symbolicName')` is the canonical representation of a resource reference. It already includes `id`, `name`, `type`, and `apiVersion`. With this proposal it also includes the scope properties for that resource (see below), so `resourceInfo()` can be passed directly to either `@scope` or `@parent`:
 
 ```bicep
 resource roleAssignment 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
@@ -123,36 +88,88 @@ resource roleAssignment 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
 }
 ```
 
-For resources declared with `@parent`, `resourceInfo('child').name` returns the child's own name segment (matching `child.name` in Bicep), and `resourceInfo('child').id` returns the ID derived from the parent. This removes the need for Bicep to emit `last(split(..., '/'))` to unqualify names.
+* For resources declared with `@parent`, `resourceInfo('child').name` returns the child's own name segment (matching `child.name` in Bicep), and `resourceInfo('child').id` returns the full ID derived from the parent. This removes the need for Bicep to emit `last(split(..., '/'))` to unqualify names.
+* Copy loop elements are referenced with `resourceInfo('symbolicName[0]')` or `resourceInfo(format('symbolicName[{0}]', index))`.
 
-Copy loop elements are referenced with `resourceInfo('symbolicName[0]')` or `resourceInfo(format('symbolicName[{0}]', index))`.
+### Scope functions
 
-### Changes to functions
-With the language versions above, the following functions return values compatible with `@scope`. Properties are only added if missing, so existing properties keep their current values:
+In the new language versions, all overloads of the following functions return values compatible with `ResourceScope` (including parameterized overloads such as `subscription(subId)`, `resourceGroup(rgName)`, `resourceGroup(subId, rgName)`, and `managementGroup(mgName)`). Properties are only added if missing, so existing properties keep their current values:
 
 | Function | Added properties |
 | - | - |
 | `tenant()` | `scopeType: 'tenant'` |
-| `managementGroup()` | `scopeType: 'managementGroup'`, `managementGroupId` |
-| `subscription()` | `scopeType: 'subscription'` (`subscriptionId` already exists) |
-| `resourceGroup()` | `scopeType: 'resourceGroup'`, `subscriptionId`, `resourceGroup` |
-| `resourceInfo()` | `resourceGroup` / `managementGroup` resources: as for the functions above. All other resources: `scopeType: 'extension'`, `resourceId` |
+| `managementGroup(...)` | `scopeType: 'managementGroup'`, `managementGroupId` |
+| `subscription(...)` | `scopeType: 'subscription'` (`subscriptionId` already exists) |
+| `resourceGroup(...)` | `scopeType: 'resourceGroup'`, `subscriptionId`, `resourceGroup` |
+| `resourceInfo(...)` | `Microsoft.Resources/resourceGroups` and `Microsoft.Management/managementGroups`: as for `resourceGroup()` / `managementGroup()` above. All other resources: `scopeType: 'extension'`, `resourceId` |
 
-`deployment()` does not describe a scope, so is unchanged.
+`deployment()` does not describe a scope, so it is unchanged.
+
+### Changes to Template JSON
+
+#### `@scope`
+A new resource property `@scope` taking a `ResourceScope` object or a language expression that evaluates to one:
+```jsonc
+"managedEnv": {
+  "type": "Microsoft.App/managedEnvironments",
+  "apiVersion": "2022-03-01",
+  "@scope": "[resourceGroup('otherRg')]",
+  "name": "env"
+  // other properties omitted
+}
+```
+
+* Omitting `@scope` (and `@parent`) keeps the current deployment's target scope.
+* `@scope` cannot be combined with `@parent` or the legacy `scope`, `subscriptionId`, or `resourceGroup` properties.
+* The value is evaluated at the start of the deployment (the same constraints as a resource's `name`, so runtime functions such as `reference()` are not permitted) and validated strictly against `ResourceScope`. Disabled resources (`condition: false`) skip `@scope` evaluation unless referenced via `resourceInfo()`.
+* The resource ID (and `resourceInfo()` output) is derived from the resolved scope:
+  * `tenant`: `/providers/<type>/<name>`
+  * `managementGroup`: `/providers/Microsoft.Management/managementGroups/<managementGroupId>/providers/<type>/<name>`
+  * `subscription`: `/subscriptions/<subscriptionId>/providers/<type>/<name>`
+  * `resourceGroup`: `/subscriptions/<subscriptionId>/resourceGroups/<resourceGroup>/providers/<type>/<name>`
+  * `extension`: `<resourceId>/providers/<type>/<name>`
+* This applies to `existing` resources as well, so an `existing` resource group declared with `@scope` can itself be used as a scope.
+* For deployments (modules), `scopeType: 'extension'` is invalid, and `location` is required for any scope other than `resourceGroup` — matching the legacy rules.
+
+#### `@parent`
+A new resource property `@parent` for child resources. Its value is a resource reference (typically `resourceInfo(...)`) or an expression that evaluates to one. A child declared with `@parent` specifies only its own single-segment name in `name`, and its full resource type in `type`:
+```jsonc
+"subnet": {
+  "type": "Microsoft.Network/virtualNetworks/subnets",
+  "apiVersion": "2024-01-01",
+  "@parent": "[resourceInfo('vnet')]",
+  "name": "subnet"
+}
+```
+
+* The value is evaluated at the start of the deployment (same constraints as `@scope`). It must evaluate to an object with a string `id` property matching a resource declared in the template (compared case-insensitively).
+* The matched template resource's `type` must equal the child's `type` minus its last segment.
+* The child's `name` must be a single path segment (no `/`). Its resource ID is `<parent id>/<last type segment>/<name>`.
+* `@parent` chains compose across multiple levels (`grandparent` -> `parent` -> `child`); cycles are rejected.
+* The child derives its scope from its parent, so `@parent` cannot be combined with `@scope`, `scope`, `subscriptionId`, or `resourceGroup`.
+* The parent may be a disabled (`condition: false`) resource, because it may already exist. This matches Bicep's behavior today for children of conditional parents.
+* If both a deployed resource and an `existing` resource in the template share the same ID, the deployed (non-disabled, non-`existing`) resource is preferred.
+
+#### Implicit dependencies
+When a resource is active (`condition` is true), the deployment engine automatically adds an implicit dependency on:
+* the template resource that `@parent` resolves to, and
+* any template resource whose represented scope matches the resolved `@scope` (by scope identity, case-insensitively — whether `@scope` was written using `resourceInfo()` or a scope function such as `resourceGroup(...)`).
+
+As in Bicep today, `existing` and disabled (`condition: false`) resources are never added as implicit dependencies. Because dependencies are added after expression evaluation, a conditional `@parent` or `@scope` only depends on the branch that was actually selected, so Bicep no longer needs to emit `dependsOn` for every branch.
 
 ### Bicep code generation
-Behind an experimental feature, Bicep emits:
+Behind an experimental feature (which enables symbolic names), Bicep emits:
 * `parent: x` as `"@parent": "[resourceInfo('x')]"` (or `resourceInfo(format('x[{0}]', i))` in loops), with only the child's own name segment in `name`. Nested resources are handled the same way.
 * `scope: x` (a resource) as `"@scope": "[resourceInfo('x')]"`, and scope functions as written, e.g. `"@scope": "[resourceGroup('sub', 'rg')]"`.
 * References to resources (`x.id`, `x.name`, ...) as `resourceInfo('x')` properties.
 * No `dependsOn` for the parent or scope target.
 * Conditional values, e.g. `parent: cond ? a : b` as `"@parent": "[if(parameters('cond'), resourceInfo('a'), resourceInfo('b'))]"`.
 
-### Why does this solve the problem?
+## Examples
 
-Depending on duck-typing means that we can just emit standard expressions to handle some more complex code-generation tasks.
+### Conditional module scope
 
-The following example is extremely difficult to solve with today's code generation that depends on "magic compiler stuff":
+This pattern is difficult to compile with legacy scope properties because the compiler has to split or rewrite the scope expression into separate `subscriptionId`/`resourceGroup` properties:
 ```bicep
 module mod 'mod.bicep' = if (!empty(otherResourceGroup)) {
   name: '${_deployment}-mod'
@@ -160,7 +177,7 @@ module mod 'mod.bicep' = if (!empty(otherResourceGroup)) {
 }
 ```
 
-With this proposal it compiles to:
+With `@scope`, it compiles directly to a standard `if()` expression:
 ```jsonc
 "mod": {
   "condition": "[not(empty(parameters('otherResourceGroup')))]",
@@ -172,9 +189,8 @@ With this proposal it compiles to:
 }
 ```
 
-## Examples
+### Conditional parent
 
-Conditional parent:
 ```bicep
 param useA bool
 
@@ -198,8 +214,11 @@ output subnetId string = subnet.id
 // outputs.subnetId: "[resourceInfo('subnet').id]"
 ```
 
-Module scoped to a resource group declared in the same template (subscription scope):
+### Module scoped to a resource group declared in the same template
+
 ```bicep
+targetScope = 'subscription'
+
 resource rg 'Microsoft.Resources/resourceGroups@2024-03-01' = { name: 'rg', location: 'eastus' }
 
 module mod 'rg.bicep' = {
@@ -221,18 +240,18 @@ module mod 'rg.bicep' = {
 
 A prototype has been built in both the deployment engine and the Bicep compiler (behind an experimental feature).
 
-* **Equivalence:** every Bicep sample in the Bicep repo compiles and passes template validation with the feature enabled. For every sample that can be evaluated locally, the resource IDs, dependencies and outputs are identical with and without the feature. This comparison found two differences, both now addressed in the design above: implicit dependencies on `existing` resources, and children of disabled parents.
-* **Code generation simplification:** with the feature enabled, the compiled samples contain no compiler-generated `resourceId()` / `extensionResourceId()` calls, fully-qualified `format('{0}/{1}', ...)` child names, `last(split(..., '/'))` name unqualification or legacy `scope` / `subscriptionId` / `resourceGroup` properties. The remaining instances are ones the user wrote explicitly.
-* **Conditional parent and scope** (e.g. `parent: cond ? a : b`) required no deployment engine changes beyond what's described above. In Bicep, each branch is validated as if it were the value; branches of `parent` must be the same resource type, and branches of `scope` must be the same kind of scope.
-* **Evaluation order:** template processing resolves and validates `@scope` and `@parent`, so tools such as Bicep's local template evaluator can process these templates even before deployment support exists.
-* **Tools that parse JSON:** any tool that derives resource IDs from `type` plus a `/`-separated `name` needs updating to use the engine's resource IDs instead (this was the case for Bicep's test template evaluator).
+* **Equivalence:** all 225 user-submitted Bicep examples in the Bicep repo compile and pass template validation with the feature enabled. For all 145 examples that can be evaluated locally, the resulting resource IDs, dependencies, and outputs are identical with and without the feature. This comparison uncovered two subtle behaviors now reflected in the design above: `existing` targets must not become implicit dependencies, and children of disabled parents must be allowed.
+* **Code generation simplification:** across all 225 compiled examples, the feature eliminates all compiler-generated `resourceId()` / `extensionResourceId()` calls, fully-qualified `format('{0}/{1}', ...)` child names, `last(split(..., '/'))` name unqualification, and legacy `scope` / `subscriptionId` / `resourceGroup` properties. The only remaining instances are ones written explicitly by the author.
+* **Conditional parent and scope:** supporting `parent: cond ? a : b` and `scope: cond ? a : b` required no deployment engine changes beyond what is described above. In Bicep, each branch is validated as if it were the value; branches of `parent` must have the same resource type, and branches of `scope` must have the same `scopeType`.
+* **Evaluation order:** template processing resolves and validates `@scope` and `@parent`, so tools such as Bicep's local template evaluator can evaluate these templates even before deployment execution support is complete.
+* **Tools that parse JSON:** any tool that reconstructs resource IDs from `type` plus a `/`-separated `name` needs updating to use the engine's resource IDs instead (this was required for Bicep's test template evaluator).
 
 ### Cases that don't need special handling
-* An inlined `existing` resource (one whose name depends on runtime values) can never be a parent or scope: Bicep already rejects these (BCP120), and `existing` resources that depend on one are inlined themselves.
-* Resource-typed parameters and resource-typed module outputs can never be a parent or scope: Bicep already rejects these (BCP229, BCP120).
+* An inlined `existing` resource (one whose name depends on runtime values) cannot be a parent or scope: Bicep already requires `parent` and `scope` to be known at deployment start (`BCP120`), and `existing` resources that depend on an inlined resource are inlined themselves.
+* Resource-typed parameters and resource-typed module outputs cannot be a parent or scope: Bicep already rejects these (`BCP229`, `BCP120`).
 
 ### Remaining gap
-References to inlined `existing` resources (e.g. `sa2.id` where `sa2`'s name depends on `sa.properties.x`) are still emitted as `resourceId(..., reference(...))` expressions, because the resource can't be declared in the template. This is unrelated to `scope` and `parent`, and is unchanged by this proposal. Closing it would require "deferred" `existing` resources whose identifiers are evaluated on first use rather than at the start of the deployment, which is out of scope for this REP.
+References to inlined `existing` resources (e.g. `sa2.id` where `sa2`'s name depends on `sa.properties.x`) are still emitted as `resourceId(..., reference(...))` expressions, because the resource cannot be declared in the template. This is unrelated to `scope` and `parent`, and is unchanged by this proposal. Closing it would require "deferred" `existing` resources whose identifiers are evaluated on first use rather than at deployment start, which is out of scope for this REP.
 
 ## Unresolved questions
 
@@ -242,5 +261,5 @@ References to inlined `existing` resources (e.g. `sa2.id` where `sa2`'s name dep
 - Should `@parent` accept values that aren't declared in the template (e.g. a resource ID of the correct type), to support resource-typed parameters?
 
 ### Resolved
-- ~~Should this spec also cover a more formalized definition of "parent" (e.g. doing something similar for `@parent`)?~~ Yes - see `@parent` above.
-- ~~Should this be gated behind a new template language version?~~ Yes - it is gated behind the experimental language versions until deployment support is complete.
+- ~~Should this spec also cover a more formalized definition of "parent" (e.g. doing something similar for `@parent`)?~~ Yes — see `@parent` above.
+- ~~Should this be gated behind a new template language version?~~ Yes — gated behind experimental language versions in the prototype, and a new language version for GA.
