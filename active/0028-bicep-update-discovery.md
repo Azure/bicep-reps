@@ -16,7 +16,7 @@ Dependabot uses these operations to support Bicep through separate ecosystems, o
 
 | Ecosystem | Updates |
 | --- | --- |
-| `bicep-artifacts` | Registry module and extension versions referenced from Bicep files and `bicepconfig.json` |
+| `bicep-artifact` | Registry module and extension versions referenced from Bicep files and `bicepconfig.json` |
 | `bicep-compiler` | The `bicep.version` pin in `bicepconfig.json` |
 
 The Dependabot team has agreed to separate ecosystems and prefers to ship a single `bicep` updater image that serves all of them. Resource API version updates, the subject of [#8324](https://github.com/Azure/bicep/issues/8324), are [deferred](#resource-api-versions-deferred) until we've researched how often and how severely an API version change breaks or changes a deployment.
@@ -325,7 +325,7 @@ No new `dependabot.yml` keys or job fields are needed. Each kind is enabled on i
 ```yaml
 version: 2
 updates:
-  - package-ecosystem: "bicep-artifacts"
+  - package-ecosystem: "bicep-artifact"
     directory: "/infra"
     schedule:
       interval: "weekly"
@@ -346,7 +346,7 @@ Shared occurrences are deduplicated by dependency identity and source location. 
 
 | Ecosystem | Version selection |
 | --- | --- |
-| `bicep-artifacts` | All `versions`, filtered by `allow`/`ignore` (including SemVer update types), Dependabot's prerelease handling, and cooldown where `publishedAt` is known. Select the newest permitted version; this need not match the module linter, which does not filter prereleases. If the newest is ignored, an older permitted version can still be proposed. |
+| `bicep-artifact` | All `versions`, filtered by `allow`/`ignore` (including SemVer update types), Dependabot's prerelease handling, and cooldown where `publishedAt` is known. Select the newest permitted version; this need not match the module linter, which does not filter prereleases. If the newest is ignored, an older permitted version can still be proposed. |
 | `bicep-compiler` | CDN releases for exact pins, with cooldown from the discovery JSON's `publishedAt`, populated from the CDN's `published_at`. Range constraints are reported but not edited. |
 
 Files reached from an entrypoint are eligible for updates even if they're outside `directory`, unless excluded with `exclude-paths`; excluded files are still read for analysis. This matches how the Terraform and Cargo ecosystems treat reachable local files. A dependency reached from several entrypoints is proposed once. A reference that leaves the repository fails the job, as described under [graph traversal](#following-the-source-and-configuration-graph).
@@ -395,7 +395,7 @@ resource legacy 'Microsoft.Storage/storageAccounts@2025-01-01' existing = {
 
 With the `dependabot.yml` above:
 
-1. The `bicep-artifacts` job runs `outdated --kind artifact` with the bundled CLI. The `0.50.0` pin inherited from `build/bicepconfig.json` doesn't change which CLI runs.
+1. The `bicep-artifact` job runs `outdated --kind artifact` with the bundled CLI. The `0.50.0` pin inherited from `build/bicepconfig.json` doesn't change which CLI runs.
 2. `outdated` follows `infra/main.bicep` to `shared/storage.bicep`, outside `/infra`, and reports every newer tag through `0.33.1`, each with its publication date.
 3. Dependabot selects `0.33.1` and runs `bicep dependency update infra/main.bicep --kind artifact --target 'br:mcr.microsoft.com/bicep/avm/res/storage/storage-account:0.33.1' --from 0.6.0 --format json`. Only the tag in `shared/storage.bicep` changes, and it keeps its `br/public:` spelling.
 4. The `bicep-compiler` job runs `bicep dependency update infra/main.bicep --kind compiler --target 0.51.0 --from 0.50.0 --format json`, editing `build/bicepconfig.json`, where the pin is declared.
@@ -432,7 +432,7 @@ Without Dependabot, a person can run `bicep dependency outdated infra/main.bicep
 1. Coordinate the `dependency` command group with the CLI naming convention proposed in [#33](https://github.com/Azure/bicep-reps/pull/33).
 2. Extract strict SemVer parsing and precedence comparison into shared code without changing linter results, and reuse registry lookup for live artifact tags. Keep prerelease selection outside that comparison. Preserve the existing resource linter's handling of every ARM API version suffix for any future resource design; no resource support ships in this rollout.
 3. Implement the operations for artifacts and Bicep version pins, marked experimental in CLI help until the JSON schema stabilizes. Test unsupported references, lookup errors, inherited pins and extension declarations, release dates, and stale `--from` values.
-4. Add the `bicep` updater image to dependabot-core with the `bicep-artifacts` and `bicep-compiler` ecosystems, run against a prerelease Bicep build. Open the matching smoke test pull request, including cooldown cases for both ecosystems, and validate end to end against public AVM consumers, such as [Azure/alz-bicep-accelerator](https://github.com/Azure/alz-bicep-accelerator) and [Azure-Samples/azure-search-openai-demo](https://github.com/Azure-Samples/azure-search-openai-demo), then against a private registry before claiming support.
+4. Add the `bicep` updater image to dependabot-core with the `bicep-artifact` and `bicep-compiler` ecosystems, run against a prerelease Bicep build. Open the matching smoke test pull request, including cooldown cases for both ecosystems, and validate end to end against public AVM consumers, such as [Azure/alz-bicep-accelerator](https://github.com/Azure/alz-bicep-accelerator) and [Azure-Samples/azure-search-openai-demo](https://github.com/Azure-Samples/azure-search-openai-demo), then against a private registry before claiming support.
 5. Merge and release the Bicep operations, then merge the updater and enable it in hosted Dependabot with the Dependabot team.
 6. Research resource API version changes separately; any `bicep-resources` ecosystem gets its own design review.
 
